@@ -53,6 +53,14 @@ impl Drop for OpacityMicromap {
             raw.free_memory(self.device_memory, None);
             raw.free_memory(self.host_memory, None);
         }
+        // openRTS: the device's memory tally (generate_allocator_report).
+        let tally = &self.shared.openrts_memory;
+        let mut blocks = tally.blocks.lock();
+        for memory in [self.device_memory, self.host_memory] {
+            if let Some((size, _)) = blocks.remove(&memory) {
+                super::OpenrtsMemory::sub(&tally.micromaps, size);
+            }
+        }
     }
 }
 
@@ -265,6 +273,8 @@ impl super::Device {
                 )
             }
             .map_err(super::map_host_device_oom_err)?;
+            shared.openrts_memory.blocks.lock().insert(memory, (size.max(256), index));
+            super::OpenrtsMemory::add(&shared.openrts_memory.micromaps, size.max(256));
             for (&buffer, &offset) in buffers.iter().zip(&offsets) {
                 unsafe { raw.bind_buffer_memory(buffer, memory, offset) }
                     .map_err(super::map_host_device_oom_and_ioca_err)?;

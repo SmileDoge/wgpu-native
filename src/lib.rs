@@ -4700,6 +4700,72 @@ pub unsafe extern "C" fn wgpuGenerateReport(
     conv::write_global_report(native_report, &context.generate_report());
 }
 
+/// openRTS: what the device's memory allocator holds (openRTS's
+/// docs/profiling.md, "Who holds the video memory"). Not in wgpu.h: openRTS
+/// finds it with GetProcAddress, so a stock wgpu-native still runs it.
+#[repr(C)]
+#[derive(Default)]
+pub struct WGPUOpenrtsMemoryReport {
+    /// Bytes of every memory block the allocator took from the API.
+    pub reserved_bytes: u64,
+    /// Bytes placed in them (the rest is the blocks' free room).
+    pub allocated_bytes: u64,
+    pub blocks: u64,
+    pub largest_block: u64,
+    /// Live allocations (D3D12; 0 on Vulkan, which counts by kind only).
+    pub allocations: u64,
+    /// By kind (Vulkan only).
+    pub buffers: u64,
+    pub textures: u64,
+    pub acceleration_structures: u64,
+    pub micromaps: u64,
+    /// The blocks by heap (Vulkan only): in video memory, in the host's.
+    pub local_blocks: u64,
+    pub host_blocks: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgpuOpenrtsDeviceMemoryReport(
+    device: native::WGPUDevice,
+    report: *mut WGPUOpenrtsMemoryReport,
+) -> native::WGPUBool {
+    let (device_id, context) = {
+        let device = device.as_ref().expect("invalid device");
+        (device.id, &device.context)
+    };
+    let Some(out) = report.as_mut() else {
+        return false as native::WGPUBool;
+    };
+    *out = WGPUOpenrtsMemoryReport::default();
+    let Some(upstream) = context.device_generate_allocator_report(device_id) else {
+        return false as native::WGPUBool;
+    };
+    out.reserved_bytes = upstream.total_reserved_bytes;
+    out.allocated_bytes = upstream.total_allocated_bytes;
+    out.blocks = upstream.blocks.len() as u64;
+    out.largest_block = upstream.blocks.iter().map(|b| b.size).max().unwrap_or(0);
+    let by_kind = upstream
+        .allocations
+        .iter()
+        .any(|a| a.name == "blocks in device-local heaps");
+    if by_kind {
+        for a in &upstream.allocations {
+            match a.name.as_str() {
+                "buffers" => out.buffers = a.size,
+                "textures" => out.textures = a.size,
+                "acceleration structures" => out.acceleration_structures = a.size,
+                "opacity micromaps" => out.micromaps = a.size,
+                "blocks in device-local heaps" => out.local_blocks = a.size,
+                "blocks in host heaps" => out.host_blocks = a.size,
+                _ => {}
+            }
+        }
+    } else {
+        out.allocations = upstream.allocations.len() as u64;
+    }
+    true as native::WGPUBool
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wgpuQueueSubmitForIndex(
     queue: native::WGPUQueue,

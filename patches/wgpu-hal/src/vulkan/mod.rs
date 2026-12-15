@@ -716,6 +716,27 @@ struct RenderPassKey {
     multiview: Option<NonZeroU32>,
 }
 
+/// openRTS: every `vkAllocateMemory` block (its size and memory type) and the
+/// bytes placed in them by kind; reported by `generate_allocator_report`.
+#[derive(Default)]
+struct OpenrtsMemory {
+    blocks: Mutex<FastHashMap<vk::DeviceMemory, (u64, u32)>>,
+    buffers: core::sync::atomic::AtomicI64,
+    textures: core::sync::atomic::AtomicI64,
+    acceleration_structures: core::sync::atomic::AtomicI64,
+    /// Opacity micromaps' own blocks (micromap.rs allocates them directly).
+    micromaps: core::sync::atomic::AtomicI64,
+}
+
+impl OpenrtsMemory {
+    fn add(counter: &core::sync::atomic::AtomicI64, bytes: u64) {
+        counter.fetch_add(bytes as i64, core::sync::atomic::Ordering::Relaxed);
+    }
+    fn sub(counter: &core::sync::atomic::AtomicI64, bytes: u64) {
+        counter.fetch_sub(bytes as i64, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct DeviceShared {
     raw: ash::Device,
     family_index: u32,
@@ -735,6 +756,9 @@ struct DeviceShared {
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
+    /// openRTS: the device memory blocks and what is placed in them, for
+    /// `generate_allocator_report` (who holds the video memory).
+    openrts_memory: OpenrtsMemory,
 
     /// Because we have cached framebuffers which are not deleted from until
     /// the device is destroyed, if the implementation of vulkan re-uses handles
@@ -766,6 +790,22 @@ pub struct Device {
     #[cfg(feature = "renderdoc")]
     render_doc: crate::auxil::renderdoc::RenderDoc,
     counters: Arc<wgt::HalCounters>,
+    /// openRTS: video memory buffers, textures and acceleration structures
+    /// from gpu-alloc's free-list allocator instead of its buddy one, which
+    /// rounds every request up to a power of two (a mipmapped texture, 4/3 of
+    /// one, to twice it: half its memory lost). `OPENRTS_VK_BUDDY=1`: the buddy.
+    openrts_free_list: bool,
+}
+
+impl Device {
+    /// openRTS: the gpu-alloc usage for memory only the device uses.
+    fn openrts_device_local(&self) -> gpu_alloc::UsageFlags {
+        if self.openrts_free_list {
+            gpu_alloc::UsageFlags::FAST_DEVICE_ACCESS | gpu_alloc::UsageFlags::TRANSIENT
+        } else {
+            gpu_alloc::UsageFlags::FAST_DEVICE_ACCESS
+        }
+    }
 }
 
 impl Drop for Device {

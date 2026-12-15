@@ -2248,6 +2248,7 @@ impl super::Adapter {
                 self.private_caps.maximum_samplers,
             )),
             memory_allocations_counter: Default::default(),
+            openrts_memory: Default::default(),
 
             texture_identity_factory: super::ResourceIdentityFactory::new(),
             texture_view_identity_factory: super::ResourceIdentityFactory::new(),
@@ -2356,6 +2357,8 @@ impl super::Adapter {
         let device = super::Device {
             shared,
             mem_allocator: Mutex::new(mem_allocator),
+            openrts_free_list: std::env::var_os("OPENRTS_VK_BUDDY")
+                .map_or(true, |value| value.is_empty() || value == "0"),
             desc_allocator: Mutex::new(desc_allocator),
             valid_ash_memory_types,
             naga_options,

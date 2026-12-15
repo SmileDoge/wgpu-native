@@ -275,6 +275,10 @@ impl gpu_alloc::MemoryDevice<vk::DeviceMemory> for super::DeviceShared {
         match unsafe { self.raw.allocate_memory(&info, None) } {
             Ok(memory) => {
                 self.memory_allocations_counter.add(1);
+                self.openrts_memory
+                    .blocks
+                    .lock()
+                    .insert(memory, (size, memory_type));
                 Ok(memory)
             }
             Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {
@@ -293,6 +297,7 @@ impl gpu_alloc::MemoryDevice<vk::DeviceMemory> for super::DeviceShared {
 
     unsafe fn deallocate_memory(&self, memory: vk::DeviceMemory) {
         self.memory_allocations_counter.sub(1);
+        self.openrts_memory.blocks.lock().remove(&memory);
 
         unsafe { self.raw.free_memory(memory, None) };
     }
@@ -1122,12 +1127,14 @@ impl crate::Device for super::Device {
             );
             flags
         } else {
-            gpu_alloc::UsageFlags::FAST_DEVICE_ACCESS
+            self.openrts_device_local()
         };
-        alloc_usage.set(
-            gpu_alloc::UsageFlags::TRANSIENT,
-            desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT),
-        );
+        if !self.openrts_free_list || alloc_usage.contains(gpu_alloc::UsageFlags::HOST_ACCESS) {
+            alloc_usage.set(
+                gpu_alloc::UsageFlags::TRANSIENT,
+                desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT),
+            );
+        }
 
         let needs_host_access = alloc_usage.contains(gpu_alloc::UsageFlags::HOST_ACCESS);
 
@@ -1168,6 +1175,7 @@ impl crate::Device for super::Device {
         }
 
         self.counters.buffer_memory.add(block.size() as isize);
+        super::OpenrtsMemory::add(&self.shared.openrts_memory.buffers, block.size());
         self.counters.buffers.add(1);
 
         Ok(super::Buffer {
@@ -1180,6 +1188,7 @@ impl crate::Device for super::Device {
         if let Some(block) = buffer.block {
             let block = block.into_inner();
             self.counters.buffer_memory.sub(block.size() as isize);
+            super::OpenrtsMemory::sub(&self.shared.openrts_memory.buffers, block.size());
             match block {
                 super::BufferMemoryBacking::Managed(block) => unsafe {
                     self.mem_allocator.lock().dealloc(&*self.shared, block)
@@ -1279,7 +1288,7 @@ impl crate::Device for super::Device {
                 gpu_alloc::Request {
                     size: image.requirements.size,
                     align_mask: image.requirements.alignment - 1,
-                    usage: gpu_alloc::UsageFlags::FAST_DEVICE_ACCESS,
+                    usage: self.openrts_device_local(),
                     memory_types: image.requirements.memory_type_bits & self.valid_ash_memory_types,
                 },
             )
@@ -1289,6 +1298,7 @@ impl crate::Device for super::Device {
         })?;
 
         self.counters.texture_memory.add(block.size() as isize);
+        super::OpenrtsMemory::add(&self.shared.openrts_memory.textures, block.size());
 
         unsafe {
             self.shared
@@ -1327,6 +1337,7 @@ impl crate::Device for super::Device {
         }
         if let Some(block) = texture.block {
             self.counters.texture_memory.sub(block.size() as isize);
+            super::OpenrtsMemory::sub(&self.shared.openrts_memory.textures, block.size());
 
             unsafe { self.mem_allocator.lock().dealloc(&*self.shared, block) };
         }
@@ -2720,7 +2731,7 @@ impl crate::Device for super::Device {
                     gpu_alloc::Request {
                         size: req.size,
                         align_mask: req.alignment - 1,
-                        usage: gpu_alloc::UsageFlags::FAST_DEVICE_ACCESS,
+                        usage: self.openrts_device_local(),
                         memory_types: req.memory_type_bits & self.valid_ash_memory_types,
                     },
                 )
@@ -2780,6 +2791,10 @@ impl crate::Device for super::Device {
                 None
             };
 
+            super::OpenrtsMemory::add(
+                &self.shared.openrts_memory.acceleration_structures,
+                block.size(),
+            );
             Ok(super::AccelerationStructure {
                 raw: raw_acceleration_structure,
                 buffer: raw_buffer,
@@ -2814,9 +2829,12 @@ impl crate::Device for super::Device {
             self.shared
                 .raw
                 .destroy_buffer(acceleration_structure.buffer, None);
-            self.mem_allocator
-                .lock()
-                .dealloc(&*self.shared, acceleration_structure.block.into_inner());
+            let block = acceleration_structure.block.into_inner();
+            super::OpenrtsMemory::sub(
+                &self.shared.openrts_memory.acceleration_structures,
+                block.size(),
+            );
+            self.mem_allocator.lock().dealloc(&*self.shared, block);
             if let Some(query) = acceleration_structure.compacted_size_query {
                 self.shared.raw.destroy_query_pool(query, None)
             }
@@ -2829,6 +2847,65 @@ impl crate::Device for super::Device {
             .set(self.shared.memory_allocations_counter.read());
 
         self.counters.as_ref().clone()
+    }
+
+    /// openRTS: gpu-alloc keeps no report, so this one is made from the
+    /// device's own tally: a block per `vkAllocateMemory`, and as allocations
+    /// the bytes placed in them by kind (names "buffers", "textures",
+    /// "acceleration structures", "opacity micromaps") and the blocks' bytes by heap ("blocks in
+    /// device-local heaps", "blocks in host heaps"), offset 0.
+    fn generate_allocator_report(&self) -> Option<wgt::AllocatorReport> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let tally = &self.shared.openrts_memory;
+        let properties = unsafe {
+            self.shared
+                .instance
+                .raw
+                .get_physical_device_memory_properties(self.shared.physical_device)
+        };
+        let mut blocks = Vec::new();
+        let (mut reserved, mut local, mut host) = (0u64, 0u64, 0u64);
+        for &(size, memory_type) in tally.blocks.lock().values() {
+            blocks.push(wgt::MemoryBlockReport {
+                size,
+                allocations: 0..0,
+            });
+            reserved += size;
+            let heap = properties
+                .memory_types
+                .get(memory_type as usize)
+                .map(|t| t.heap_index as usize)
+                .and_then(|h| properties.memory_heaps.get(h));
+            match heap {
+                Some(h) if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) => local += size,
+                _ => host += size,
+            }
+        }
+        let placed = |counter: &core::sync::atomic::AtomicI64| counter.load(Relaxed).max(0) as u64;
+        let (buffers, textures, structures, micromaps) = (
+            placed(&tally.buffers),
+            placed(&tally.textures),
+            placed(&tally.acceleration_structures),
+            placed(&tally.micromaps),
+        );
+        let entry = |name: &str, size: u64| wgt::AllocationReport {
+            name: name.into(),
+            offset: 0,
+            size,
+        };
+        Some(wgt::AllocatorReport {
+            allocations: vec![
+                entry("buffers", buffers),
+                entry("textures", textures),
+                entry("acceleration structures", structures),
+                entry("opacity micromaps", micromaps),
+                entry("blocks in device-local heaps", local),
+                entry("blocks in host heaps", host),
+            ],
+            blocks,
+            total_allocated_bytes: buffers + textures + structures + micromaps,
+            total_reserved_bytes: reserved,
+        })
     }
 
     fn tlas_instance_to_bytes(&self, instance: TlasInstance) -> Vec<u8> {
