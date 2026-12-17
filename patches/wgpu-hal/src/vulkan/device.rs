@@ -1143,7 +1143,19 @@ impl crate::Device for super::Device {
                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
             })?;
 
-        let alignment_mask = req.alignment - 1;
+        let mut alignment_mask = req.alignment - 1;
+        // openRTS: a BLAS/TLAS build's scratch starts at its buffer's address,
+        // which must be a multiple of minAccelerationStructureScratchOffsetAlignment
+        // (at most 256 by the spec); the buffer's own memory requirements do
+        // not ask for it. The buddy allocator's power-of-two blocks happened
+        // to give it; the free list does not (the device lost a few seconds
+        // after ray-traced shadows were switched on, 2026-12-17).
+        if desc
+            .usage
+            .contains(wgt::BufferUses::ACCELERATION_STRUCTURE_SCRATCH)
+        {
+            alignment_mask |= 255;
+        }
 
         let block = unsafe {
             self.mem_allocator.lock().alloc(
@@ -2730,7 +2742,9 @@ impl crate::Device for super::Device {
                     &*self.shared,
                     gpu_alloc::Request {
                         size: req.size,
-                        align_mask: req.alignment - 1,
+                        // openRTS: an acceleration structure's address is a
+                        // multiple of 256 (create_buffer's scratch note).
+                        align_mask: (req.alignment - 1) | 255,
                         usage: self.openrts_device_local(),
                         memory_types: req.memory_type_bits & self.valid_ash_memory_types,
                     },
