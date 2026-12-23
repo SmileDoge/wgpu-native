@@ -4437,13 +4437,18 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
     let context = &surface.context;
     let surface_texture = surface_texture.expect("invalid return pointer \"surface_texture\"");
 
+    // openRTS: a frame refused is told by its status (NULL, Error as the
+    // header says), never a panic: across this extern "C" function a panic
+    // ends the whole program (a server ended by its window's frame).
+    surface_texture.texture = std::ptr::null_mut();
     let surface_data_guard = surface.data.lock();
     let surface_data = match surface_data_guard.as_ref() {
         Some(surface_data) => surface_data,
-        None => handle_error_fatal(
-            wgc::present::SurfaceError::NotConfigured,
-            "wgpuSurfaceGetCurrentTexture",
-        ),
+        None => {
+            log::error!("Error in wgpuSurfaceGetCurrentTexture: the surface is not configured");
+            surface_texture.status = native::WGPUSurfaceGetCurrentTextureStatus_Error;
+            return;
+        }
     };
 
     match context.surface_get_current_texture(surface.id, None) {
@@ -4476,7 +4481,21 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
                 None => std::ptr::null_mut(),
             };
         }
-        Err(cause) => handle_error_fatal(cause, "wgpuSurfaceGetCurrentTexture"),
+        Err(cause) => {
+            // openRTS: its status, the cause to the device's error sink (its
+            // uncaptured error or lost callback).
+            surface_texture.status = match &cause {
+                wgc::present::SurfaceError::Device(wgc::device::DeviceError::Lost) => {
+                    native::WGPUSurfaceGetCurrentTextureStatus_DeviceLost
+                }
+                wgc::present::SurfaceError::Device(wgc::device::DeviceError::OutOfMemory) => {
+                    native::WGPUSurfaceGetCurrentTextureStatus_OutOfMemory
+                }
+                _ => native::WGPUSurfaceGetCurrentTextureStatus_Error,
+            };
+            log::error!("Error in wgpuSurfaceGetCurrentTexture: {cause}");
+            handle_error(&surface_data.error_sink, cause, None, "wgpuSurfaceGetCurrentTexture");
+        }
     };
 }
 
