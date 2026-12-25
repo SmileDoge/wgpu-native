@@ -682,6 +682,15 @@ pub unsafe fn map_shader_module<'a>(
     panic!("Shader not provided.");
 }
 
+/// openRTS's fork: a module asked for without wgpu's count on every loop.
+#[inline]
+pub unsafe fn map_skips_loop_bounding(
+    _: &native::WGPUShaderModuleDescriptor,
+    checks: Option<&native::WGPUShaderModuleChecks>,
+) -> bool {
+    checks.is_some_and(|checks| checks.skipLoopBounding != 0)
+}
+
 #[inline]
 pub unsafe fn map_image_copy_texture(
     native: &native::WGPUTexelCopyTextureInfo,

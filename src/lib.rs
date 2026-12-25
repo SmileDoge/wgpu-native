@@ -4,8 +4,8 @@ use conv::{
     from_u64_bits, map_adapter_type, map_backend_type, map_bind_group_entry,
     map_bind_group_layout_entry, map_device_descriptor, map_instance_backend_flags,
     map_instance_descriptor, map_pipeline_layout_descriptor, map_query_set_descriptor,
-    map_query_set_index, map_shader_module, map_surface, map_surface_configuration,
-    CreateSurfaceParams,
+    map_query_set_index, map_shader_module, map_skips_loop_bounding, map_surface,
+    map_surface_configuration, CreateSurfaceParams,
 };
 use core::slice;
 use parking_lot::Mutex;
@@ -2424,9 +2424,17 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModule(
         }
     };
 
+    // openRTS's fork: the caller vouches that every loop of this module ends.
+    let mut runtime_checks = wgt::ShaderRuntimeChecks::default();
+    if follow_chain!(
+        map_skips_loop_bounding((descriptor),
+        WGPUSType_ShaderModuleChecks => native::WGPUShaderModuleChecks)
+    ) {
+        runtime_checks.force_loop_bounding = false;
+    }
     let desc = wgc::pipeline::ShaderModuleDescriptor {
         label: desc_label,
-        runtime_checks: wgt::ShaderRuntimeChecks::default(),
+        runtime_checks,
     };
 
     let (shader_module_id, error) =

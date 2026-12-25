@@ -19,6 +19,8 @@ typedef enum WGPUNativeSType {
     // openRTS's fork: ray queries (wgpuDeviceCreateBlas / Tlas).
     WGPUSType_BindGroupEntryAccelerationStructure = 0x00030100,
     WGPUSType_BindGroupLayoutEntryAccelerationStructure = 0x00030101,
+    // openRTS's fork: which of wgpu's own checks a shader module goes without.
+    WGPUSType_ShaderModuleChecks = 0x00030102,
     WGPUNativeSType_Force32 = 0x7FFFFFFF
 } WGPUNativeSType;
 
@@ -418,6 +420,21 @@ typedef struct WGPUBindGroupEntryAccelerationStructure {
     WGPUChainedStruct chain;
     WGPUTlas tlas;
 } WGPUBindGroupEntryAccelerationStructure;
+
+// Chained on a WGPUShaderModuleDescriptor. Not chained, or zero: the module
+// keeps every check, as in wgpu-native.
+//
+// skipLoopBounding: wgpu puts a count of 2^64 turns into every loop, so that
+// the driver's compiler never meets one without an end (undefined behaviour:
+// it may drop other checks on the strength of it). It costs time in each turn
+// and keeps the compiler from unrolling. Only for a shader whose every loop is
+// known to end, never for one from outside the program. The checks of buffer
+// and array bounds stay.
+#define WGPU_OPENRTS_SHADER_MODULE_CHECKS 1
+typedef struct WGPUShaderModuleChecks {
+    WGPUChainedStruct chain;
+    WGPUBool skipLoopBounding;
+} WGPUShaderModuleChecks;
 
 #ifdef __cplusplus
 extern "C" {
