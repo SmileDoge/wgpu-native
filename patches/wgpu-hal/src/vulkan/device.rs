@@ -568,14 +568,13 @@ impl super::Device {
             Ok(swapchain) => swapchain,
             Err(error) => {
                 return Err(match error {
-                    vk::Result::ERROR_SURFACE_LOST_KHR
-                    | vk::Result::ERROR_INITIALIZATION_FAILED => crate::SurfaceError::Lost,
+                    vk::Result::ERROR_INITIALIZATION_FAILED => crate::SurfaceError::Lost,
                     vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
                         crate::SurfaceError::Other("Native window is in use")
                     }
                     // We don't use VK_EXT_image_compression_control
                     // VK_ERROR_COMPRESSION_EXHAUSTED_EXT
-                    other => super::map_host_device_oom_and_lost_err(other).into(),
+                    other => super::map_swapchain_err("vkCreateSwapchainKHR", other),
                 });
             }
         };
@@ -615,6 +614,7 @@ impl super::Device {
             next_acquire_index: 0,
             present_semaphores,
             next_present_time: None,
+            pending_acquire: None,
         })
     }
 

@@ -4330,7 +4330,13 @@ pub unsafe extern "C" fn wgpuSurfaceConfigure(
     ));
 
     match context.surface_configure(surface.id, device.id, &surface_config) {
-        Some(cause) => handle_error_fatal(cause, "wgpuSurfaceConfigure"),
+        // openRTS: a window that cannot take its images just now (minimised, its full screen taken) is told to
+        // the device's error sink, never a panic: across this extern "C" function a panic ends the program.
+        // The surface is not configured then: its frames have the status Error until it is.
+        Some(cause) => {
+            log::error!("Error in wgpuSurfaceConfigure: {cause}");
+            handle_error(&device.error_sink, cause, None, "wgpuSurfaceConfigure");
+        }
         None => {
             let mut surface_data_guard = surface.data.lock();
             *surface_data_guard = Some(SurfaceData {

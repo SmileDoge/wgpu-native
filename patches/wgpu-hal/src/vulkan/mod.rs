@@ -437,6 +437,8 @@ struct Swapchain {
     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
     /// so the VK_GOOGLE_display_timing extension is present.
     next_present_time: Option<vk::PresentTimeGOOGLE>,
+    /// openRTS: the image (and whether suboptimal) acquired whose fence was not signalled in time.
+    pending_acquire: Option<(u32, bool)>,
 }
 
 impl Swapchain {
@@ -1674,15 +1676,8 @@ impl crate::Queue for Queue {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.swapchain_fn.queue_present(self.raw, &vk_info) }.map_err(|error| {
-                match error {
-                    vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
-                    vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
-                    // We don't use VK_EXT_full_screen_exclusive
-                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                    _ => map_host_device_oom_and_lost_err(error).into(),
-                }
-            })?
+            unsafe { self.swapchain_fn.queue_present(self.raw, &vk_info) }
+                .map_err(|error| map_swapchain_err("vkQueuePresentKHR", error))?
         };
         if suboptimal {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
@@ -1725,6 +1720,32 @@ fn map_host_device_oom_err(err: vk::Result) -> crate::DeviceError {
             get_oom_err(err)
         }
         e => get_unexpected_err(e),
+    }
+}
+
+/// openRTS: a refusal of a call on a swapchain. Only VK_ERROR_DEVICE_LOST and the two of memory are the
+/// device's own. Any other is the window's (the driver took the full screen from it, a code the call is not
+/// said to return): the surface is to be configured again, the device is sound. Before, every unforeseen
+/// code was `Unexpected`, for which wgpu-core loses the device for good.
+fn map_swapchain_err(call: &str, err: vk::Result) -> crate::SurfaceError {
+    match err {
+        vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
+        vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
+        vk::Result::ERROR_DEVICE_LOST
+        | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
+            log::error!("{call}: {err:?}");
+            map_host_device_oom_and_lost_err(err).into()
+        }
+        // We don't use VK_EXT_full_screen_exclusive, but a driver may take it on by itself.
+        vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => {
+            log::warn!("{call}: {err:?}");
+            crate::SurfaceError::Outdated
+        }
+        other => {
+            log::error!("{call}: {other:?} ({}), the surface is lost", other.as_raw());
+            crate::SurfaceError::Lost
+        }
     }
 }
 
@@ -1802,11 +1823,15 @@ fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
     panic!("Unexpected Vulkan error: {_err:?}");
 
     #[allow(unreachable_code)]
-    crate::DeviceError::Unexpected
+    {
+        log::error!("Unexpected Vulkan error: {_err:?} ({})", _err.as_raw());
+        crate::DeviceError::Unexpected
+    }
 }
 
 /// Returns [`crate::DeviceError::OutOfMemory`].
 fn get_oom_err(_err: vk::Result) -> crate::DeviceError {
+    log::error!("Vulkan: {_err:?}");
     crate::DeviceError::OutOfMemory
 }
 
@@ -1817,7 +1842,10 @@ fn get_lost_err() -> crate::DeviceError {
     panic!("Device lost");
 
     #[allow(unreachable_code)]
-    crate::DeviceError::Lost
+    {
+        log::error!("Vulkan: VK_ERROR_DEVICE_LOST");
+        crate::DeviceError::Lost
+    }
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]

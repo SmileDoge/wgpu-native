@@ -187,10 +187,21 @@ impl super::Swapchain {
             };
         };
 
-        unsafe { device.destroy_fence(self.fence, None) }
+        // openRTS: an image acquired and not ready yet: its fence and semaphore are the driver's until it is.
+        // Given a tenth of a second more; after that these two are left undestroyed, one pair a time it happens.
+        let in_use = self.pending_acquire.take().is_some()
+            && unsafe { device.wait_for_fences(&[self.fence], false, 100_000_000) }.is_err();
+        let in_use_index = in_use.then_some(self.next_acquire_index);
+
+        if !in_use {
+            unsafe { device.destroy_fence(self.fence, None) }
+        }
 
         // We cannot take this by value, as the function returns `self`.
-        for semaphore in self.acquire_semaphores.drain(..) {
+        for (index, semaphore) in self.acquire_semaphores.drain(..).enumerate() {
+            if Some(index) == in_use_index {
+                continue;
+            }
             let arc_removed = Arc::into_inner(semaphore).expect(
                 "Trying to destroy a SurfaceAcquireSemaphores that is still in use by a SurfaceTexture",
             );
@@ -1104,14 +1115,21 @@ impl crate::Surface for super::Surface {
         // thus waited for `locked_swapchain_semaphores.acquire`, wait for all
         // of them to finish, thus ensuring that it's okay to pass `acquire` to
         // `vkAcquireNextImageKHR` again.
-        swapchain.device.wait_for_fence(
+        //
+        // openRTS: not finished in time, the semaphore is still in use: no frame this time.
+        if !swapchain.device.wait_for_fence(
             fence,
             acquire_semaphore_guard.previously_used_submission_index,
             timeout_ns,
-        )?;
+        )? {
+            return Ok(None);
+        }
 
         // will block if no image is available
-        let (index, suboptimal) = match unsafe {
+        //
+        // openRTS: an image acquired before and not ready in time then is the one to wait for on.
+        let pending = swapchain.pending_acquire.take();
+        let (index, suboptimal) = match pending.map(Ok).unwrap_or_else(|| unsafe {
             profiling::scope!("vkAcquireNextImageKHR");
             swapchain.functor.acquire_next_image(
                 swapchain.raw,
@@ -1119,7 +1137,7 @@ impl crate::Surface for super::Surface {
                 acquire_semaphore_guard.acquire,
                 swapchain.fence,
             )
-        } {
+        }) {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
             // See the comment in `Queue::present`.
             #[cfg(target_os = "android")]
@@ -1129,13 +1147,8 @@ impl crate::Surface for super::Surface {
             Err(error) => {
                 return match error {
                     vk::Result::TIMEOUT => Ok(None),
-                    vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                        Err(crate::SurfaceError::Outdated)
-                    }
-                    vk::Result::ERROR_SURFACE_LOST_KHR => Err(crate::SurfaceError::Lost),
-                    // We don't use VK_EXT_full_screen_exclusive
-                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                    other => Err(super::map_host_device_oom_and_lost_err(other).into()),
+                    vk::Result::NOT_READY => Err(crate::SurfaceError::Outdated),
+                    other => Err(super::map_swapchain_err("vkAcquireNextImageKHR", other)),
                 };
             }
         };
@@ -1150,12 +1163,24 @@ impl crate::Surface for super::Surface {
         // On other platforms, this wait may serve to slightly decrease frame
         // latency, depending on how the platform implements waiting within
         // acquire.
+        //
+        // openRTS: VK_TIMEOUT is no failure. A window going to or from the full screen may have its image
+        // ready later than the timeout; mapped as an error it lost the device for good. The image stays
+        // acquired, and the next call waits for it.
         unsafe {
-            swapchain
+            match swapchain
                 .device
                 .raw
                 .wait_for_fences(&[swapchain.fence], false, timeout_ns)
-                .map_err(super::map_host_device_oom_and_lost_err)?;
+            {
+                Ok(()) => (),
+                Err(vk::Result::TIMEOUT) => {
+                    log::warn!("The window's image was not ready in {} ms", timeout_ns / 1_000_000);
+                    swapchain.pending_acquire = Some((index, suboptimal));
+                    return Ok(None);
+                }
+                Err(error) => return Err(super::map_host_device_oom_and_lost_err(error).into()),
+            }
 
             swapchain
                 .device
